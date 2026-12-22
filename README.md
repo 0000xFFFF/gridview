@@ -2,7 +2,7 @@
 
 ![preview](preview/preview.gif)
 
-Rewrite of the Electron version, built for folders with tens of thousands of files. Made to be faster.
+Rewrite of the [Electron version](https://github.com/0000xFFFF/gridview-legacy), built for folders with tens of thousands of files. Made to be faster.
 
 ## Build (Linux)
 
