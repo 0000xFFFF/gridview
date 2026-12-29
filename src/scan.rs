@@ -35,6 +35,15 @@ pub struct Item {
 }
 
 impl Item {
+    /// Total pixel count (width * height), or `None` while dimensions are unknown.
+    pub fn pixel_area(&self) -> Option<u64> {
+        if self.w == 0 || self.h == 0 {
+            None
+        } else {
+            Some(self.w as u64 * self.h as u64)
+        }
+    }
+
     pub fn aspect(&self) -> f32 {
         if self.w == 0 || self.h == 0 {
             return if self.kind == Kind::Video {

@@ -76,7 +76,11 @@ impl Layout {
                 cursor += HEADER_H;
             }
             let mut fresh = vec![cursor; columns];
-            let col_h = if compact { &mut shared_col_h } else { &mut fresh };
+            let col_h = if compact {
+                &mut shared_col_h
+            } else {
+                &mut fresh
+            };
             for &id in &g.ids {
                 // Shortest column wins, ties go to the leftmost => the first
                 // `columns` items form row 1 left-to-right, then row 2, ...
@@ -212,12 +216,20 @@ mod tests {
         // 3 groups of 2 equal squares each, 4 columns.
         let items: Vec<Item> = (0..6).map(|_| item(100, 100)).collect();
         let groups: Vec<Group> = (0..3)
-            .map(|g| Group { label: format!("g{g}"), ids: vec![g * 2, g * 2 + 1] })
+            .map(|g| Group {
+                label: format!("g{g}"),
+                ids: vec![g * 2, g * 2 + 1],
+            })
             .collect();
         let normal = Layout::compute(&items, &groups, 1000.0, 4, 4.0, true, false);
         let compact = Layout::compute(&items, &groups, 1000.0, 4, 4.0, true, true);
         assert!(compact.headers.is_empty());
-        assert!(compact.total_h < normal.total_h * 0.7, "{} vs {}", compact.total_h, normal.total_h);
+        assert!(
+            compact.total_h < normal.total_h * 0.7,
+            "{} vs {}",
+            compact.total_h,
+            normal.total_h
+        );
         // group 1 starts in the columns to the right of group 0, on the first row
         assert_eq!(compact.y_of[2], compact.y_of[0]);
         assert_eq!(compact.group_of[2], 1);

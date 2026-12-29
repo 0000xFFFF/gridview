@@ -1,7 +1,7 @@
 //! Free helper functions: fonts, OS integration (open / reveal / copy), drawing
 //! bits, viewer zoom maths and grouping of the items.
 
-use crate::globals::{DateGran, GroupMode};
+use crate::globals::{DateGran, GroupMode, SortOrder};
 use crate::layout::Group;
 use crate::scan::Item;
 use chrono::{Datelike, Local, TimeZone};
@@ -231,8 +231,39 @@ pub fn draw_play(p: &egui::Painter, c: Pos2, s: f32) {
     ));
 }
 
-pub fn build_groups(items: &[Item], mode: GroupMode, gran: DateGran, root: &Path) -> Vec<Group> {
+pub fn build_groups(
+    items: &[Item],
+    mode: GroupMode,
+    gran: DateGran,
+    sort_order: SortOrder,
+    root: &Path,
+) -> Vec<Group> {
     match mode {
+        GroupMode::PixelSize => {
+            if items.is_empty() {
+                return vec![];
+            }
+            let mut ids: Vec<u32> = (0..items.len() as u32).collect();
+            ids.sort_by(|&a, &b| {
+                let area_a = items[a as usize].pixel_area();
+                let area_b = items[b as usize].pixel_area();
+                use std::cmp::Ordering;
+                match (area_a, area_b) {
+                    (Some(a), Some(b)) => match sort_order {
+                        SortOrder::Asc => a.cmp(&b),
+                        SortOrder::Desc => b.cmp(&a),
+                    },
+                    // Unknown dimensions go last in either direction.
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                }
+            });
+            vec![Group {
+                label: "By pixel size".to_owned(),
+                ids,
+            }]
+        }
         GroupMode::Folder => {
             let mut m: BTreeMap<PathBuf, Vec<u32>> = BTreeMap::new();
             for (i, it) in items.iter().enumerate() {
@@ -451,5 +482,46 @@ mod tests {
             8.0,
         );
         assert_eq!((z, pan), (1.0, Vec2::ZERO));
+    }
+
+    fn sized_item(w: u32, h: u32) -> Item {
+        Item {
+            path: PathBuf::from(format!("{w}x{h}.jpg")),
+            kind: crate::scan::Kind::Image,
+            modified: 0,
+            created: 0,
+            size: 0,
+            w,
+            h,
+        }
+    }
+
+    #[test]
+    fn pixel_size_sort_orders_by_area_ascending_and_descending() {
+        // areas: 400, 900 (30x30), 600 (20x30), unknown -> last in both directions
+        let items = vec![
+            sized_item(20, 20),
+            sized_item(30, 30),
+            sized_item(20, 30),
+            sized_item(0, 0),
+        ];
+        let asc = build_groups(
+            &items,
+            GroupMode::PixelSize,
+            DateGran::Day,
+            SortOrder::Asc,
+            Path::new(""),
+        );
+        assert_eq!(asc.len(), 1);
+        assert_eq!(asc[0].ids, vec![0, 2, 1, 3]);
+
+        let desc = build_groups(
+            &items,
+            GroupMode::PixelSize,
+            DateGran::Day,
+            SortOrder::Desc,
+            Path::new(""),
+        );
+        assert_eq!(desc[0].ids, vec![1, 2, 0, 3]);
     }
 }

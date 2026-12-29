@@ -11,7 +11,8 @@ mod config;
 mod encryption;
 
 use crate::globals::{
-    DateGran, GroupMode, Tex, APP_NAME, SLIDER_COLUMNS_MAX, SLIDER_COLUMNS_MIN, TEX_BUDGET_BYTES,
+    DateGran, GroupMode, SortOrder, Tex, APP_NAME, SLIDER_COLUMNS_MAX, SLIDER_COLUMNS_MIN,
+    TEX_BUDGET_BYTES,
 };
 
 use clap::Parser;
@@ -88,6 +89,7 @@ struct App {
     gap: f32,
     group_mode: GroupMode,
     gran: DateGran,
+    sort_order: SortOrder,
     compact: bool,
     zoom_acc: f32,
 
@@ -148,6 +150,7 @@ impl App {
             gap: gap_for(config.compact),
             group_mode: config.group_mode,
             gran: config.gran,
+            sort_order: config.sort_order,
             compact: config.compact,
             zoom_acc: 1.0,
             groups_dirty: false,
@@ -256,6 +259,9 @@ impl App {
                             it.h = h;
                         }
                     }
+                    if self.group_mode == GroupMode::PixelSize {
+                        self.groups_dirty = true;
+                    }
                     self.layout_dirty = true;
                 }
                 ScanMsg::Done => {
@@ -268,7 +274,13 @@ impl App {
 
     fn rebuild_groups(&mut self) {
         self.groups_dirty = false;
-        self.groups = build_groups(&self.items, self.group_mode, self.gran, &self.root);
+        self.groups = build_groups(
+            &self.items,
+            self.group_mode,
+            self.gran,
+            self.sort_order,
+            &self.root,
+        );
         self.order = self
             .groups
             .iter()
@@ -322,13 +334,18 @@ impl App {
     fn relayout(&mut self, width: f32) {
         // Keep the item that was at the top of the screen at the top of the screen.
         let anchor = self.layout.anchor_at(self.scroll_y);
+        let show_headers = match self.group_mode {
+            GroupMode::Modified | GroupMode::Created => true,
+            GroupMode::Folder => self.groups.len() > 1,
+            GroupMode::PixelSize => false,
+        };
         self.layout = Layout::compute(
             &self.items,
             &self.groups,
             width,
             self.columns,
             self.gap,
-            self.group_mode != GroupMode::Folder || self.groups.len() > 1,
+            show_headers,
             self.compact,
         );
         self.layout_dirty = false;
@@ -351,6 +368,9 @@ impl App {
                             it.w = w;
                             it.h = h;
                             self.layout_dirty = true;
+                            if self.group_mode == GroupMode::PixelSize {
+                                self.groups_dirty = true;
+                            }
                         }
                     }
                     let ci = egui::ColorImage::from_rgb([w as usize, h as usize], img.as_raw());
@@ -1189,13 +1209,18 @@ impl eframe::App for App {
                 egui::ComboBox::from_id_source("group")
                     .selected_text(self.group_mode.label())
                     .show_ui(ui, |ui| {
-                        for m in [GroupMode::Folder, GroupMode::Modified, GroupMode::Created] {
+                        for m in [
+                            GroupMode::Folder,
+                            GroupMode::Modified,
+                            GroupMode::Created,
+                            GroupMode::PixelSize,
+                        ] {
                             changed |= ui
                                 .selectable_value(&mut self.group_mode, m, m.label())
                                 .changed();
                         }
                     });
-                if self.group_mode != GroupMode::Folder {
+                if matches!(self.group_mode, GroupMode::Modified | GroupMode::Created) {
                     egui::ComboBox::from_id_source("gran")
                         .selected_text(if self.gran == DateGran::Day {
                             "Day"
@@ -1209,6 +1234,19 @@ impl eframe::App for App {
                             changed |= ui
                                 .selectable_value(&mut self.gran, DateGran::Month, "Month")
                                 .changed();
+                        });
+                }
+                if self.group_mode == GroupMode::PixelSize {
+                    ui.separator();
+                    ui.label("Order");
+                    egui::ComboBox::from_id_source("sort_order")
+                        .selected_text(self.sort_order.label())
+                        .show_ui(ui, |ui| {
+                            for order in [SortOrder::Asc, SortOrder::Desc] {
+                                changed |= ui
+                                    .selectable_value(&mut self.sort_order, order, order.label())
+                                    .changed();
+                            }
                         });
                 }
                 if changed {
@@ -1354,6 +1392,7 @@ fn main() -> eframe::Result<()> {
         SortMode::ModifiedMonth => (GroupMode::Modified, DateGran::Month),
         SortMode::CreatedDay => (GroupMode::Created, DateGran::Day),
         SortMode::CreatedMonth => (GroupMode::Created, DateGran::Month),
+        SortMode::PixelSize => (GroupMode::PixelSize, DateGran::Month),
     };
 
     let config = AppConfig {
@@ -1365,6 +1404,7 @@ fn main() -> eframe::Result<()> {
         columns: args.columns,
         group_mode,
         gran,
+        sort_order: args.order,
         compact: args.compact,
     };
 

@@ -1,4 +1,4 @@
-use crate::globals::{GroupMode, DateGran};
+use crate::globals::{DateGran, GroupMode, SortOrder};
 
 use std::path::PathBuf;
 
@@ -12,6 +12,6 @@ pub struct AppConfig {
     pub columns: usize,
     pub group_mode: GroupMode,
     pub gran: DateGran,
+    pub sort_order: SortOrder,
     pub compact: bool,
 }
-

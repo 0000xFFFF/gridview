@@ -1,12 +1,7 @@
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
-use crate::globals::{
-    APP_NAME,
-    SLIDER_COLUMNS_DEFAULT,
-    WINDOW_HEIGHT,
-    WINDOW_WIDTH,
-};
+use crate::globals::{SortOrder, APP_NAME, SLIDER_COLUMNS_DEFAULT, WINDOW_HEIGHT, WINDOW_WIDTH};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,6 +29,10 @@ pub struct Args {
     /// Sort/group files
     #[arg(short = 's', long, value_enum, default_value_t = SortMode::CreatedDay)]
     pub sort: SortMode,
+
+    /// Sort direction, used by pixel-size sorting
+    #[arg(short = 'o', long, value_enum, default_value = "desc")]
+    pub order: SortOrder,
 
     /// Compact layout: pack small groups side by side instead of one group per row block
     #[arg(short = 'C', long)]
@@ -67,4 +66,5 @@ pub enum SortMode {
     ModifiedMonth,
     CreatedDay,
     CreatedMonth,
+    PixelSize,
 }

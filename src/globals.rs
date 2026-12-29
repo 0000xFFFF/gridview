@@ -14,6 +14,7 @@ pub enum GroupMode {
     Folder,
     Modified,
     Created,
+    PixelSize,
 }
 impl GroupMode {
     pub fn label(self) -> &'static str {
@@ -21,6 +22,23 @@ impl GroupMode {
             GroupMode::Folder => "By folder",
             GroupMode::Modified => "By date modified",
             GroupMode::Created => "By date created",
+            GroupMode::PixelSize => "By pixel size",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+pub enum SortOrder {
+    #[value(name = "asc", alias = "ascending")]
+    Asc,
+    #[value(name = "desc", alias = "descending")]
+    Desc,
+}
+impl SortOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortOrder::Asc => "Ascending",
+            SortOrder::Desc => "Descending",
         }
     }
 }
@@ -30,7 +48,6 @@ pub enum DateGran {
     Day,
     Month,
 }
-
 
 pub struct Tex {
     pub handle: TextureHandle,
