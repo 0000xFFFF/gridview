@@ -30,7 +30,7 @@ pub struct Args {
     #[arg(short = 's', long, value_enum, default_value_t = SortMode::CreatedDay)]
     pub sort: SortMode,
 
-    /// Sort direction, used by pixel-size sorting
+    /// Sort direction (ascending or descending)
     #[arg(short = 'o', long, value_enum, default_value = "desc")]
     pub order: SortOrder,
 

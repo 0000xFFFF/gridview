@@ -271,7 +271,8 @@ pub fn build_groups(
                     .or_default()
                     .push(i as u32);
             }
-            m.into_iter()
+            let mut groups: Vec<Group> = m
+                .into_iter()
                 .map(|(dir, mut ids)| {
                     ids.sort_by_cached_key(|&i| {
                         items[i as usize]
@@ -279,6 +280,9 @@ pub fn build_groups(
                             .file_name()
                             .map(|n| n.to_string_lossy().to_lowercase())
                     });
+                    if sort_order == SortOrder::Desc {
+                        ids.reverse();
+                    }
                     let rel = dir.strip_prefix(root).unwrap_or(&dir);
                     let label = if rel.as_os_str().is_empty() {
                         root.file_name()
@@ -289,7 +293,11 @@ pub fn build_groups(
                     };
                     Group { label, ids }
                 })
-                .collect()
+                .collect();
+            if sort_order == SortOrder::Desc {
+                groups.reverse();
+            }
+            groups
         }
         GroupMode::Modified | GroupMode::Created => {
             let ts = |it: &Item| {
@@ -319,13 +327,23 @@ pub fn build_groups(
                     .1
                     .push(i as u32);
             }
-            m.into_values()
-                .rev()
+            let mut groups: Vec<Group> = m
+                .into_values()
                 .map(|(label, mut ids)| {
-                    ids.sort_by_key(|&i| std::cmp::Reverse(ts(&items[i as usize])));
+                    if sort_order == SortOrder::Desc {
+                        ids.sort_by_key(|&i| std::cmp::Reverse(ts(&items[i as usize])));
+                    } else {
+                        ids.sort_by_key(|&i| ts(&items[i as usize]));
+                    }
                     Group { label, ids }
                 })
-                .collect()
+                .collect();
+            // BTreeMap iterates in ascending key order (oldest dates first).
+            // For Desc, reverse so newest dates are first.
+            if sort_order == SortOrder::Desc {
+                groups.reverse();
+            }
+            groups
         }
     }
 }

@@ -1236,19 +1236,17 @@ impl eframe::App for App {
                                 .changed();
                         });
                 }
-                if self.group_mode == GroupMode::PixelSize {
-                    ui.separator();
-                    ui.label("Order");
-                    egui::ComboBox::from_id_source("sort_order")
-                        .selected_text(self.sort_order.label())
-                        .show_ui(ui, |ui| {
-                            for order in [SortOrder::Asc, SortOrder::Desc] {
-                                changed |= ui
-                                    .selectable_value(&mut self.sort_order, order, order.label())
-                                    .changed();
-                            }
-                        });
-                }
+                ui.separator();
+                ui.label("Order");
+                egui::ComboBox::from_id_source("sort_order")
+                    .selected_text(self.sort_order.label())
+                    .show_ui(ui, |ui| {
+                        for order in [SortOrder::Asc, SortOrder::Desc] {
+                            changed |= ui
+                                .selectable_value(&mut self.sort_order, order, order.label())
+                                .changed();
+                        }
+                    });
                 if changed {
                     self.groups_dirty = true;
                 }
