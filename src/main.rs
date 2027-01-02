@@ -22,6 +22,7 @@ use config::AppConfig;
 mod scan;
 mod search;
 mod thumbs;
+mod trash;
 mod utils;
 
 #[cfg(feature = "video-thumbnails")]
@@ -44,6 +45,12 @@ use utils::{
     build_groups, clamp_pan, copy_full_path, draw_play, fit_within, gap_for, group_shade,
     open_external, paint_flash, reveal_in_file_manager, setup_fonts, zoom_at, FLASH_SECS,
 };
+
+struct SelectDrag {
+    start: Pos2,
+    current: Pos2,
+    base: HashSet<u32>,
+}
 
 struct Viewer {
     id: u32,
@@ -126,6 +133,17 @@ struct App {
     flash: Option<(u32, Instant)>,
     /// Mouse wheel delta taken away from the grid while the viewer is open.
     viewer_scroll: f32,
+
+    /// Currently selected item ids.
+    selection: HashSet<u32>,
+    /// Anchor for Shift+click range selection.
+    selection_anchor: Option<u32>,
+    /// Active rubber-band selection.
+    select_drag: Option<SelectDrag>,
+    /// Files waiting for confirmation before being moved to the trash.
+    confirm_delete: Option<Vec<PathBuf>>,
+    /// Last trash error, shown in the status bar.
+    delete_error: Option<String>,
 }
 
 impl App {
@@ -174,6 +192,11 @@ impl App {
             pending_reveal: None,
             flash: None,
             viewer_scroll: 0.0,
+            selection: HashSet::new(),
+            selection_anchor: None,
+            select_drag: None,
+            confirm_delete: None,
+            delete_error: None,
         };
         match config.single_file {
             Some(file) => app.open_single(file, &ctx),
@@ -189,6 +212,11 @@ impl App {
         self.pending_reveal = None;
         self.flash = None;
         self.single_file = None;
+        self.selection.clear();
+        self.selection_anchor = None;
+        self.select_drag = None;
+        self.confirm_delete = None;
+        self.delete_error = None;
         self.path_input = root.to_string_lossy().into_owned();
         self.root = root.clone();
         self.items.clear();
@@ -424,6 +452,202 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------ selection / trash
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let mut ids: Vec<u32> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| self.selection.contains(id))
+            .collect();
+        if ids.is_empty() {
+            ids = self.selection.iter().copied().collect();
+            ids.sort_unstable();
+        }
+        ids.into_iter()
+            .filter_map(|id| self.items.get(id as usize).map(|it| it.path.clone()))
+            .collect()
+    }
+
+    fn request_delete_selection(&mut self) {
+        let paths = self.selected_paths();
+        if !paths.is_empty() {
+            self.confirm_delete = Some(paths);
+        }
+    }
+
+    fn remove_trashed(&mut self, deleted: &HashSet<PathBuf>, ctx: &egui::Context) {
+        let had_viewer = self.viewer.is_some();
+        let viewer_path = self
+            .viewer
+            .as_ref()
+            .and_then(|v| self.items.get(v.id as usize).map(|it| it.path.clone()));
+        let before = self.items.len();
+        self.items.retain(|it| !deleted.contains(&it.path));
+        if self.items.len() == before {
+            return;
+        }
+
+        if had_viewer {
+            let keep = viewer_path
+                .filter(|p| !deleted.contains(p))
+                .and_then(|p| self.items.iter().position(|it| it.path == p));
+            match keep {
+                Some(i) => {
+                    if let Some(v) = &mut self.viewer {
+                        v.id = i as u32;
+                    }
+                }
+                None => {
+                    self.viewer = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                        "gridview - {}",
+                        self.root.to_string_lossy()
+                    )));
+                }
+            }
+        }
+        if self
+            .single_file
+            .as_ref()
+            .map_or(false, |p| deleted.contains(p))
+        {
+            self.single_file = None;
+        }
+
+        self.selection.clear();
+        self.selection_anchor = None;
+        self.select_drag = None;
+        self.flash = None;
+        self.pending_reveal = None;
+
+        // Ids index into `items`, so drop every id-keyed cache and rebuild.
+        self.tex.clear();
+        self.tex_bytes = 0;
+        self.failed.clear();
+        self.last_wanted.clear();
+        self.thumbs = Thumbs::new(ctx.clone());
+        self.scan = None;
+        self.scanning = false;
+        self.rel_lc.clear();
+        self.search.dirty = true;
+        self.groups_dirty = true;
+        self.layout_dirty = true;
+    }
+
+    fn do_trash(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
+        let mut deleted = HashSet::new();
+        let mut errors = Vec::new();
+        for p in paths {
+            match trash::trash(p) {
+                Ok(()) => {
+                    deleted.insert(p.clone());
+                }
+                Err(e) => errors.push(format!("{}: {}", p.display(), e)),
+            }
+        }
+        if !deleted.is_empty() {
+            self.remove_trashed(&deleted, ctx);
+        }
+        self.delete_error = if errors.is_empty() {
+            None
+        } else {
+            Some(format!("Could not move to trash: {}", errors.join("; ")))
+        };
+    }
+
+    fn confirm_delete_ui(&mut self, ctx: &egui::Context) {
+        let Some(paths) = self.confirm_delete.clone() else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        let (enter, escape) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        let mut choice: Option<bool> = None;
+        let shown = paths.len().min(8);
+        let lines = shown as f32 + usize::from(paths.len() > shown) as f32;
+        let panel_h = 156.0 + lines * 18.0;
+        let panel_rect = Rect::from_center_size(screen.center(), vec2(460.0, panel_h));
+        egui::Area::new(Id::new("confirm_delete_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let block = ui.allocate_rect(screen, Sense::click_and_drag());
+                if block.clicked() {
+                    let outside = ctx
+                        .input(|i| i.pointer.interact_pos())
+                        .map_or(true, |p| !panel_rect.contains(p));
+                    if outside {
+                        choice = Some(false);
+                    }
+                }
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+                ui.allocate_ui_at_rect(panel_rect, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(Color32::from_gray(28))
+                        .show(ui, |ui| {
+                            ui.set_min_width(420.0);
+                            ui.heading("Move to Trash");
+                            ui.add_space(4.0);
+                            if paths.len() == 1 {
+                                ui.label("Move this file to the trash?");
+                            } else {
+                                ui.label(format!(
+                                    "Move these {} files to the trash?",
+                                    paths.len()
+                                ));
+                            }
+                            ui.add_space(4.0);
+                            for p in paths.iter().take(shown) {
+                                let name = p
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                                ui.label(RichText::new(name).small().weak());
+                            }
+                            if paths.len() > shown {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "… and {} more",
+                                        paths.len() - shown
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Cancel").clicked() {
+                                    choice = Some(false);
+                                }
+                                if ui.button("🗑 Move to Trash").clicked() {
+                                    choice = Some(true);
+                                }
+                            });
+                        });
+                });
+            });
+        if escape {
+            choice = Some(false);
+        }
+        if enter {
+            choice = Some(true);
+        }
+        match choice {
+            Some(true) => {
+                self.confirm_delete = None;
+                self.do_trash(&paths, ctx);
+            }
+            Some(false) => self.confirm_delete = None,
+            None => {}
+        }
+    }
+
     // ---------------------------------------------------------------- viewer
     fn open_viewer(&mut self, ctx: &egui::Context, id: u32) {
         let it = &self.items[id as usize];
@@ -484,6 +708,7 @@ impl App {
     }
 
     fn viewer_ui(&mut self, ctx: &egui::Context) {
+        let modal_open = self.confirm_delete.is_some();
         let Some(v) = &mut self.viewer else { return };
 
         if let Ok(Some(ci)) = v.rx.try_recv() {
@@ -568,6 +793,7 @@ impl App {
             Step(i32),
             External,
             Reveal,
+            Delete,
         }
         let mut act = Act::None;
 
@@ -751,6 +977,11 @@ impl App {
                         copy_full_path(ui.ctx(), &self.items[id as usize].path);
                         ui.close_menu();
                     }
+                    ui.separator();
+                    if ui.button("🗑 Move to Trash").clicked() {
+                        act = Act::Delete;
+                        ui.close_menu();
+                    }
                 });
                 if resp.middle_clicked() {
                     reveal_in_file_manager(&self.items[id as usize].path);
@@ -782,31 +1013,33 @@ impl App {
             }
         }
 
-        ctx.input(|i| {
-            if i.key_pressed(Key::Escape) {
-                act = Act::Close;
-            } else if i.key_pressed(Key::ArrowRight) {
-                act = Act::Step(1);
-            } else if i.key_pressed(Key::ArrowLeft) {
-                act = Act::Step(-1);
-            } else if i.key_pressed(Key::Enter) {
-                act = Act::External;
-            } else if i.key_pressed(Key::Space) {
-                #[cfg(feature = "video-player")]
-                {
-                    if let Some(player) = v.player.as_mut() {
-                        player.toggle_play();
-                    } else {
+        if !modal_open {
+            ctx.input(|i| {
+                if i.key_pressed(Key::Escape) {
+                    act = Act::Close;
+                } else if i.key_pressed(Key::ArrowRight) {
+                    act = Act::Step(1);
+                } else if i.key_pressed(Key::ArrowLeft) {
+                    act = Act::Step(-1);
+                } else if i.key_pressed(Key::Enter) {
+                    act = Act::External;
+                } else if i.key_pressed(Key::Space) {
+                    #[cfg(feature = "video-player")]
+                    {
+                        if let Some(player) = v.player.as_mut() {
+                            player.toggle_play();
+                        } else {
+                            act = Act::External;
+                        }
+                    }
+
+                    #[cfg(not(feature = "video-player"))]
+                    {
                         act = Act::External;
                     }
                 }
-
-                #[cfg(not(feature = "video-player"))]
-                {
-                    act = Act::External;
-                }
-            }
-        });
+            });
+        }
 
         match act {
             Act::None => {}
@@ -842,6 +1075,9 @@ impl App {
             }
             Act::Reveal => reveal_in_file_manager(&self.items[id as usize].path),
             Act::External => open_external(&self.items[id as usize].path),
+            Act::Delete => {
+                self.confirm_delete = Some(vec![self.items[id as usize].path.clone()]);
+            }
         }
     }
 
@@ -866,7 +1102,9 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
 
-        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let mut sa = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .drag_to_scroll(false);
         if let Some((y, left)) = self.scroll_target.take() {
             sa = sa.vertical_scroll_offset(y.max(0.0));
             if left > 1 {
@@ -887,13 +1125,90 @@ impl App {
     fn paint_grid(&mut self, ui: &mut egui::Ui, viewport: Rect, outer: f32, ppp: f32) {
         let inner_w = ui.available_width();
         self.bar_reserve = (outer - inner_w).max(0.0);
-        let (area, _) =
-            ui.allocate_exact_size(vec2(inner_w, self.layout.total_h.max(1.0)), Sense::hover());
+        let (area, bg) = ui.allocate_exact_size(
+            vec2(inner_w, self.layout.total_h.max(1.0)),
+            Sense::click_and_drag(),
+        );
         let origin = area.min;
         let (top, bot) = (viewport.min.y, viewport.max.y);
         let vh = viewport.height();
         self.view_h = vh;
         let painter = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+
+        // Rubber-band selection: left-to-right selects fully enclosed tiles
+        // (AutoCAD window), right-to-left selects every touched tile (crossing).
+        if bg.drag_started_by(PointerButton::Primary) {
+            let start = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| bg.interact_pointer_pos())
+                .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+            if let Some(start) = start {
+                let additive = ctx.input(|i| i.modifiers.command || i.modifiers.shift);
+                let base = if additive {
+                    self.selection.clone()
+                } else {
+                    self.selection.clear();
+                    self.selection_anchor = None;
+                    HashSet::new()
+                };
+                self.select_drag = Some(SelectDrag {
+                    start,
+                    current: start,
+                    base,
+                });
+            }
+        }
+        if self.select_drag.is_some() {
+            if let Some(p) = ctx.input(|i| i.pointer.latest_pos()) {
+                if let Some(drag) = self.select_drag.as_mut() {
+                    drag.current = p;
+                }
+            }
+            let new_sel = {
+                let lay = &self.layout;
+                let drag = self.select_drag.as_ref().unwrap();
+                let rect = Rect::from_two_pos(drag.start, drag.current);
+                let crossing = drag.current.x < drag.start.x;
+                let mut hits = Vec::new();
+                lay.visit(rect.min.y - origin.y, rect.max.y - origin.y, |c, p| {
+                    let r = Rect::from_min_size(
+                        origin + vec2(lay.col_x(c), p.y),
+                        vec2(lay.col_w, p.h),
+                    );
+                    let ok = if crossing {
+                        rect.intersects(r)
+                    } else {
+                        rect.contains_rect(r)
+                    };
+                    if ok {
+                        hits.push(p.id);
+                    }
+                });
+                let mut s = drag.base.clone();
+                for id in hits {
+                    s.insert(id);
+                }
+                s
+            };
+            self.selection = new_sel;
+        }
+        let mut selection_overlay = self.select_drag.as_ref().map(|drag| {
+            (
+                Rect::from_two_pos(drag.start, drag.current),
+                drag.current.x < drag.start.x,
+            )
+        });
+        if bg.drag_stopped_by(PointerButton::Primary)
+            || (self.select_drag.is_some() && !ctx.input(|i| i.pointer.primary_down()))
+        {
+            self.select_drag = None;
+            selection_overlay = None;
+        }
+        if bg.clicked() && !ctx.input(|i| i.modifiers.command || i.modifiers.shift) {
+            self.selection.clear();
+            self.selection_anchor = None;
+        }
 
         // one pass over visible + prefetch range
         let mut vis: Vec<(u32, Rect)> = vec![];
@@ -966,8 +1281,8 @@ impl App {
         }
 
         // tiles
-        let ctx = ui.ctx().clone();
         let mut clicked = None;
+        let mut delete_requested = false;
         let pointer = ctx.pointer_hover_pos();
         // Dim non-matching tiles only when there is something to show instead.
         let search_on = self.search.active() && self.search.total() > 0;
@@ -1026,6 +1341,14 @@ impl App {
                     painter.rect_filled(r, 0.0, bg);
                 }
             }
+            if self.selection.contains(&id) {
+                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(70, 140, 255, 48));
+                painter.rect_stroke(
+                    r,
+                    0.0,
+                    Stroke::new(2.0_f32, Color32::from_rgb(80, 150, 255)),
+                );
+            }
             if item.kind == Kind::Video {
                 let c = r.center();
                 painter.circle_filled(c, 20.0, Color32::from_black_alpha(140));
@@ -1064,7 +1387,14 @@ impl App {
                     }
                 }
             });
+            if resp.secondary_clicked() && !self.selection.contains(&id) {
+                self.selection.clear();
+                self.selection.insert(id);
+                self.selection_anchor = Some(id);
+            }
+            let selected_count = self.selection.len();
             let menu_open = resp.context_menu_opened();
+            let mut delete_clicked = false;
             resp.context_menu(|ui| {
                 if ui.button("🚀 Open externally").clicked() {
                     open_external(&item.path);
@@ -1078,11 +1408,64 @@ impl App {
                     copy_full_path(ui.ctx(), &item.path);
                     ui.close_menu();
                 }
+                ui.separator();
+                let label = if selected_count > 1 {
+                    format!("🗑 Move {} items to Trash", selected_count)
+                } else {
+                    "🗑 Move to Trash".to_owned()
+                };
+                if ui.button(label).clicked() {
+                    delete_clicked = true;
+                    ui.close_menu();
+                }
             });
+            if delete_clicked {
+                delete_requested = true;
+            }
             if resp.middle_clicked() {
                 reveal_in_file_manager(&item.path);
-            } else if resp.clicked() && !menu_open {
+            } else if resp.double_clicked() {
                 clicked = Some(id);
+            } else if resp.clicked() && !menu_open {
+                let mods = ctx.input(|i| i.modifiers);
+                if mods.command {
+                    if !self.selection.remove(&id) {
+                        self.selection.insert(id);
+                    }
+                    self.selection_anchor = Some(id);
+                } else if mods.shift {
+                    let anchor = self.selection_anchor;
+                    if let Some(a) = anchor {
+                        if let (Some(&pa), Some(&pb)) = (
+                            self.order_pos.get(a as usize),
+                            self.order_pos.get(id as usize),
+                        ) {
+                            let (lo, hi) = if pa <= pb {
+                                (pa as usize, pb as usize)
+                            } else {
+                                (pb as usize, pa as usize)
+                            };
+                            self.selection.clear();
+                            for k in lo..=hi {
+                                if let Some(&oid) = self.order.get(k) {
+                                    self.selection.insert(oid);
+                                }
+                            }
+                        } else {
+                            self.selection.clear();
+                            self.selection.insert(id);
+                            self.selection_anchor = Some(id);
+                        }
+                    } else {
+                        self.selection.clear();
+                        self.selection.insert(id);
+                        self.selection_anchor = Some(id);
+                    }
+                } else {
+                    self.selection.clear();
+                    self.selection.insert(id);
+                    self.selection_anchor = Some(id);
+                }
             }
             if pointer.map_or(false, |p| r.contains(p)) {
                 painter.rect_stroke(
@@ -1099,6 +1482,39 @@ impl App {
         }
         if let Some((_, t, Some(r))) = flash {
             paint_flash(&painter, r, t);
+        }
+        if let Some((rect, crossing)) = selection_overlay {
+            let (fill, stroke_color) = if crossing {
+                (
+                    Color32::from_rgba_unmultiplied(70, 200, 110, 35),
+                    Color32::from_rgb(90, 225, 130),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(70, 130, 255, 35),
+                    Color32::from_rgb(90, 155, 255),
+                )
+            };
+            painter.rect_filled(rect, 0.0, fill);
+            if crossing {
+                let pts = [
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                    rect.left_top(),
+                ];
+                for shape in
+                    egui::Shape::dashed_line(&pts, Stroke::new(1.5_f32, stroke_color), 7.0, 4.0)
+                {
+                    painter.add(shape);
+                }
+            } else {
+                painter.rect_stroke(rect, 0.0, Stroke::new(1.5_f32, stroke_color));
+            }
+        }
+        if delete_requested {
+            self.request_delete_selection();
         }
         if let Some(id) = clicked {
             self.open_viewer(&ctx, id);
@@ -1120,7 +1536,7 @@ impl eframe::App for App {
         // Ctrl+F opens the search, Esc closes it, F3 / Shift+F3 jump between hits.
         // (Ignored while the viewer is open: it owns Esc and the arrow keys.)
         let mut key_step = 0;
-        if self.viewer.is_none() {
+        if self.viewer.is_none() && self.confirm_delete.is_none() {
             let was_open = self.search.open;
             let (find, esc, prev, next) = ctx.input_mut(|i| {
                 (
@@ -1142,6 +1558,15 @@ impl eframe::App for App {
             } else {
                 0
             };
+        }
+
+        // Delete moves the selected files to the trash (after confirmation).
+        if self.viewer.is_none()
+            && self.confirm_delete.is_none()
+            && !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+        {
+            self.request_delete_selection();
         }
 
         // drag & drop a folder onto the window
@@ -1302,7 +1727,13 @@ impl eframe::App for App {
                     self.tex_bytes >> 20
                 )
             };
-            ui.label(txt);
+            ui.horizontal(|ui| {
+                ui.label(txt);
+                if let Some(err) = &self.delete_error {
+                    ui.separator();
+                    ui.colored_label(Color32::from_rgb(224, 98, 98), err);
+                }
+            });
             ui.add_space(3.0);
         });
 
@@ -1354,6 +1785,7 @@ impl eframe::App for App {
         }
 
         self.viewer_ui(ctx);
+        self.confirm_delete_ui(ctx);
     }
 }
 
