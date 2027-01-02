@@ -144,6 +144,13 @@ struct App {
     confirm_delete: Option<Vec<PathBuf>>,
     /// Last trash error, shown in the status bar.
     delete_error: Option<String>,
+
+    /// Last pointer y while middle-button drag scrolling.
+    mmb_scroll_last: Option<f32>,
+    /// Whether the current/last middle-button hold moved enough to scroll.
+    mmb_was_drag: bool,
+    /// Pointer velocity (points/s) for kinetic scrolling after a middle drag.
+    mmb_vel: f32,
 }
 
 impl App {
@@ -197,6 +204,9 @@ impl App {
             select_drag: None,
             confirm_delete: None,
             delete_error: None,
+            mmb_scroll_last: None,
+            mmb_was_drag: false,
+            mmb_vel: 0.0,
         };
         match config.single_file {
             Some(file) => app.open_single(file, &ctx),
@@ -217,6 +227,9 @@ impl App {
         self.select_drag = None;
         self.confirm_delete = None;
         self.delete_error = None;
+        self.mmb_scroll_last = None;
+        self.mmb_was_drag = false;
+        self.mmb_vel = 0.0;
         self.path_input = root.to_string_lossy().into_owned();
         self.root = root.clone();
         self.items.clear();
@@ -1102,10 +1115,77 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
 
+        // Middle mouse button: hold and drag to pan, with kinetic scrolling
+        // after release (same velocity/friction as egui's drag-to-scroll).
+        let grid_rect = ui.available_rect_before_wrap();
+        let (middle_down, press_origin, latest_pos, pointer_vel, dt, wheel_input) =
+            ui.ctx().input(|i| {
+                (
+                    i.pointer.middle_down(),
+                    i.pointer.press_origin(),
+                    i.pointer.latest_pos(),
+                    i.pointer.velocity().y,
+                    i.stable_dt.min(0.1),
+                    i.smooth_scroll_delta.y != 0.0 || i.raw_scroll_delta.y != 0.0,
+                )
+            });
+        let mut mmb_offset = None;
+        if self.viewer.is_some() || self.confirm_delete.is_some() {
+            self.mmb_scroll_last = None;
+            self.mmb_vel = 0.0;
+        } else if middle_down {
+            self.mmb_vel = 0.0;
+            if let Some(pos) = latest_pos {
+                if self.mmb_scroll_last.is_none() {
+                    let start = press_origin.unwrap_or(pos);
+                    if grid_rect.contains(start) {
+                        self.mmb_scroll_last = Some(start.y);
+                        self.mmb_was_drag = false;
+                    }
+                }
+                if let Some(last_y) = self.mmb_scroll_last {
+                    let dy = pos.y - last_y;
+                    if dy != 0.0 {
+                        self.mmb_was_drag = true;
+                        mmb_offset = Some((self.scroll_y - dy).max(0.0));
+                    }
+                    self.mmb_scroll_last = Some(pos.y);
+                    self.mmb_vel = pointer_vel;
+                }
+            }
+        } else {
+            if self.mmb_scroll_last.take().is_some() && !self.mmb_was_drag {
+                self.mmb_vel = 0.0;
+            }
+            if wheel_input {
+                self.mmb_vel = 0.0;
+            }
+            if self.mmb_vel != 0.0 {
+                const FRICTION: f32 = 1000.0;
+                const STOP_SPEED: f32 = 20.0;
+                let friction = FRICTION * dt;
+                if friction >= self.mmb_vel.abs() || self.mmb_vel.abs() < STOP_SPEED {
+                    self.mmb_vel = 0.0;
+                } else {
+                    self.mmb_vel -= friction * self.mmb_vel.signum();
+                }
+                if self.mmb_vel != 0.0 {
+                    mmb_offset = Some((self.scroll_y - self.mmb_vel * dt).max(0.0));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+
         let mut sa = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .drag_to_scroll(false);
-        if let Some((y, left)) = self.scroll_target.take() {
+        if let Some(y) = mmb_offset {
+            sa = sa.vertical_scroll_offset(y);
+            if middle_down {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            }
+            ui.ctx().request_repaint();
+        } else if let Some((y, left)) = self.scroll_target.take() {
             sa = sa.vertical_scroll_offset(y.max(0.0));
             if left > 1 {
                 self.scroll_target = Some((y, left - 1));
@@ -1422,7 +1502,7 @@ impl App {
             if delete_clicked {
                 delete_requested = true;
             }
-            if resp.middle_clicked() {
+            if resp.middle_clicked() && !self.mmb_was_drag {
                 reveal_in_file_manager(&item.path);
             } else if resp.double_clicked() {
                 clicked = Some(id);
@@ -1786,6 +1866,9 @@ impl eframe::App for App {
 
         self.viewer_ui(ctx);
         self.confirm_delete_ui(ctx);
+        if !ctx.input(|i| i.pointer.middle_down()) {
+            self.mmb_was_drag = false;
+        }
     }
 }
 
